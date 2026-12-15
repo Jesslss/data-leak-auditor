@@ -1,39 +1,70 @@
+﻿from __future__ import annotations
+
 import json
-from pathlib import Path
-from leak_auditor.cli import main
+from collections import Counter
+from typing import Any
 
 
-def test_cli_returns_zero_when_clean(tmp_path: Path, capsys):
-    safe_file = tmp_path / "notes.txt"
-    safe_file.write_text("tudo certo por aqui\n", encoding="utf-8")
-
-    exit_code = main([str(safe_file)])
-    captured = capsys.readouterr()
-
-    assert exit_code == 0
-    assert "Nenhum possível vazamento encontrado" in captured.out
+def _get_field(finding: Any, *names: str, default: Any = "") -> Any:
+    for name in names:
+        if isinstance(finding, dict) and name in finding:
+            return finding[name]
+        if hasattr(finding, name):
+            return getattr(finding, name)
+    return default
 
 
-def test_cli_returns_one_and_masks_secret_in_json(tmp_path: Path, capsys):
-    secret_value = "sk_live_supersecret_value_12345"
-    target = tmp_path / "config.env"
-    target.write_text(f"API_KEY={secret_value}\n", encoding="utf-8")
-
-    exit_code = main([str(target), "--format", "json"])
-    captured = capsys.readouterr()
-
-    assert exit_code == 1
-    payload = json.loads(captured.out)
-    assert payload["total_findings"] == 1
-    assert payload["by_type"]["CREDENTIAL"] == 1
-    assert secret_value not in captured.out
+def mask_secret(value: str) -> str:
+    if not value:
+        return "***"
+    if len(value) <= 4:
+        return "*" * len(value)
+    return f"{value[:2]}{'*' * (len(value) - 4)}{value[-2:]}"
 
 
-def test_cli_returns_two_for_missing_path(tmp_path: Path, capsys):
-    missing = tmp_path / "nao_existe"
+def format_text_report(findings: list[Any]) -> str:
+    if not findings:
+        return "Nenhum possível vazamento encontrado."
 
-    exit_code = main([str(missing)])
-    captured = capsys.readouterr()
+    lines = [f"Possíveis vazamentos encontrados: {len(findings)}"]
+    for item in findings:
+        finding_type = _get_field(item, "finding_type", "type", "category", default="UNKNOWN")
+        file_path = _get_field(item, "file_path", "path", "file", default="<desconhecido>")
+        line_number = _get_field(item, "line_number", "line", default="?")
+        raw_value = str(_get_field(item, "masked_value", "value", "match", "secret", default=""))
+        masked = raw_value if "***" in raw_value else mask_secret(raw_value)
+        lines.append(f"- [{finding_type}] {file_path}:{line_number} -> {masked}")
 
-    assert exit_code == 2
-    assert "Caminho não encontrado" in captured.err
+    return "\n".join(lines)
+
+
+def format_json_report(findings: list[Any]) -> str:
+    by_type_counter: Counter[str] = Counter()
+    serialized_findings: list[dict[str, Any]] = []
+
+    for item in findings:
+        finding_type = str(_get_field(item, "finding_type", "type", "category", default="UNKNOWN"))
+        by_type_counter[finding_type] += 1
+
+        file_path = _get_field(item, "file_path", "path", "file", default=None)
+        line_number = _get_field(item, "line_number", "line", default=None)
+        raw_value = str(_get_field(item, "masked_value", "value", "match", "secret", default=""))
+        masked = raw_value if "***" in raw_value else mask_secret(raw_value)
+
+        entry: dict[str, Any] = {
+            "type": finding_type,
+            "masked_value": masked,
+        }
+        if file_path is not None:
+            entry["file"] = str(file_path)
+        if line_number is not None:
+            entry["line"] = line_number
+
+        serialized_findings.append(entry)
+
+    payload = {
+        "total_findings": len(findings),
+        "by_type": dict(by_type_counter),
+        "findings": serialized_findings,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
